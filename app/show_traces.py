@@ -1,6 +1,5 @@
 """Run one question down each path (docs / live API / chat / decline) and print its trace,
 then confirm the MCP tool is registered."""
-import os
 import sys
 
 sys.stdout.reconfigure(encoding="utf-8")

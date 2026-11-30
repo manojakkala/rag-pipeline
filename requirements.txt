@@ -1,10 +1,11 @@
 # Runtime dependencies for the RAG assistant (ingest + query + web app).
 psycopg[binary,pool]==3.2.3   # Postgres driver + connection pool (provides psycopg_pool)
+psycopg-pool>=3.2,<4.0   # explicit floor: the pool health check (check_connection) needs 3.2+
 python-dotenv==1.0.1     # loads DATABASE_URL / GROQ_API_KEY from .env.local (local dev)
 fastembed>=0.4,<1.0      # local ONNX embeddings (bge-small) + cross-encoder reranker — no API key, CPU
 pgvector>=0.3,<1.0       # pgvector type adapter, so Python vectors map to the vector column
-openai>=1.40,<2.0        # OpenAI SDK — also drives Groq (Groq is OpenAI-compatible)
+openai>=1.55,<2.0        # OpenAI SDK — also drives Groq; 1.55+ for the reasoning_effort argument
 mcp>=1.2,<2.0            # Model Context Protocol SDK — exposes the assistant as a tool
 flask>=3.0,<4.0          # web backend for the chat UI
 gunicorn>=21,<24         # production WSGI server used in the Docker image
-flask-limiter>=3.5,<4.0  # per-IP rate limiting on /ask (protects the Groq quota on the public demo)
+flask-limiter>=3.5,<4.0  # per-IP + global rate limits on /ask and /ask_stream (protect the Groq quota)

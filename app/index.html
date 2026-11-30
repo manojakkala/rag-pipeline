@@ -261,7 +261,7 @@ function renderAnswer(text, sources){
   return html;
 }
 
-const ROUTE_CLASS = {RAG:'b-rag',API:'b-api',CHAT:'b-chat',DECLINE:'b-decline',BLOCKED:'b-decline',error:'b-decline'};
+const ROUTE_CLASS = {RAG:'b-rag',API:'b-api',CHAT:'b-chat',DECLINE:'b-decline',BLOCKED:'b-decline',error:'b-decline',busy:'b-decline','rate-limited':'b-decline'};
 function routeBadge(r){ return `<span class="badge ${ROUTE_CLASS[r]||'b-rag'}">${esc(r)}</span>`; }
 
 function renderTrace(data){

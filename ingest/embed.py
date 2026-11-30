@@ -8,6 +8,9 @@ and stores that vector on the chunk row.
 Idempotent + cheap: we only embed chunks whose `embedding` is still NULL, so
 re-running skips work already done (that's the "skip unchanged content" idea).
 
+Note: ingest/chunk.py now embeds as it re-indexes (so live search never sees empty embeddings).
+This script remains as a BACKFILL tool for any chunk that still has no embedding.
+
 First run downloads the model (~130 MB) once, then caches it.
 Run:  .venv\\Scripts\\python.exe ingest\\embed.py
 """

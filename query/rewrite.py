@@ -8,12 +8,11 @@ so vocabulary-gap questions ("run on my own servers") match the docs' own words
 import os
 import re
 
-from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv(".env.local")
 
-client = OpenAI(api_key=os.environ["GROQ_API_KEY"], base_url="https://api.groq.com/openai/v1")
+from llm import client, CHEAP                                      # shared client + low-effort setting
 MODEL = os.environ.get("GROQ_SMALL_MODEL", "openai/gpt-oss-20b")  # rewriting is easy → cheap/fast model
 
 REWRITE_SYSTEM = (
@@ -27,6 +26,7 @@ REWRITE_SYSTEM = (
 
 def rewrite_query(question: str) -> str:
     resp = client.chat.completions.create(
+        **CHEAP,
         model=MODEL,
         temperature=0,
         messages=[

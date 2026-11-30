@@ -9,13 +9,13 @@ Classify a question into the right path BEFORE any retrieval happens:
 One cheap LLM call (routing is an easy task → small model).
 """
 import os
+import re
 
-from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv(".env.local")
 
-client = OpenAI(api_key=os.environ["GROQ_API_KEY"], base_url="https://api.groq.com/openai/v1")
+from llm import client, CHEAP                                      # shared client + low-effort setting
 MODEL = os.environ.get("GROQ_SMALL_MODEL", "openai/gpt-oss-20b")  # cheap/fast model
 
 ROUTER_SYSTEM = (
@@ -47,6 +47,7 @@ def route(question: str, history=None) -> str:
     else:
         user_content = question
     resp = client.chat.completions.create(
+        **CHEAP,
         model=MODEL,
         temperature=0,
         messages=[
@@ -55,9 +56,12 @@ def route(question: str, history=None) -> str:
         ],
     )
     label = (resp.choices[0].message.content or "").strip().upper()
-    for v in VALID:
-        if v in label:
-            return v
+    words = re.findall(r"[A-Z]+", label)
+    if words and words[0] in VALID:              # the normal case: the reply IS the label
+        return words[0]
+    found = {w for w in words if w in VALID}     # otherwise accept it only if exactly one label appears
+    if len(found) == 1:
+        return found.pop()
     return "RAG"  # safe default: if unsure, try the docs rather than refuse
 
 

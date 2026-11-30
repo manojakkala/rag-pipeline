@@ -13,7 +13,11 @@ from pathlib import Path
 # In CI without a database configured, skip gracefully (green) instead of crashing (red).
 # Add a DATABASE_URL repo secret in GitHub to activate the real gate against your DB.
 if not os.environ.get("DATABASE_URL"):
-    print("DATABASE_URL not set - skipping quality gate (add the secret to enable it).")
+    # A green build that tested nothing is easy to mistake for a pass — so say it LOUDLY.
+    # The "::warning::" line becomes a yellow annotation on the GitHub Actions run page.
+    print("::warning title=Quality gate SKIPPED::No DATABASE_URL secret - retrieval quality was NOT "
+          "tested. Add it in GitHub > Settings > Secrets and variables > Actions.")
+    print("SKIPPED - quality gate did not run (DATABASE_URL not set).", file=sys.stderr)
     sys.exit(0)
 
 sys.path.insert(0, "query")

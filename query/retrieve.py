@@ -49,24 +49,34 @@ def _vector_ids(cur, qvec, n):
     return cur.fetchall()
 
 
-def _keyword_ids(cur, question, n):
-    """Top-n chunk ids by keyword (exact-word) match, Postgres full-text."""
+_AND_QUERY = "plainto_tsquery('english', %s)"                                  # every word must match
+_OR_QUERY = "replace(plainto_tsquery('english', %s)::text, '&', '|')::tsquery"  # any word may match
+
+
+def _keyword_ids(cur, question, n, mode="and"):
+    """Top-n chunk ids by keyword (exact-word) match, Postgres full-text, ranked by ts_rank_cd.
+    mode="and": every word must appear — precise, but a full question rarely matches anything.
+    mode="or":  any word may appear — far more candidates; ts_rank_cd still puts the best first.
+    Measured on the golden set: OR wins when there is NO reranker (rewrite + hybrid: recall@10
+    95% -> 100%, MRR 0.800 -> 0.842); AND wins when the cross-encoder reranks afterwards
+    (recall@10 100% vs 95%), because OR's extra candidates add noise the reranker must sort."""
+    tsq = _OR_QUERY if mode == "or" else _AND_QUERY
     cur.execute(
-        "SELECT chunk_id, doc_id FROM chunks "
-        "WHERE tsv @@ plainto_tsquery('english', %s) "
-        "ORDER BY ts_rank_cd(tsv, plainto_tsquery('english', %s)) DESC LIMIT %s",
+        f"SELECT chunk_id, doc_id FROM chunks WHERE tsv @@ {tsq} "
+        f"ORDER BY ts_rank_cd(tsv, {tsq}) DESC LIMIT %s",
         (question, question, n),
     )
     return cur.fetchall()
 
 
-def retrieve_hybrid(question: str, k: int = 5, pool: int = 50, rrf_k: int = 60):
+def retrieve_hybrid(question: str, k: int = 5, pool: int = 50, rrf_k: int = 60, keyword: str = "and"):
     """Run BOTH searches (wide net = `pool`), fuse by rank with RRF, return top k.
-    RRF: a doc's score = sum of 1/(rrf_k + rank) over each list it appears in."""
+    RRF: a doc's score = sum of 1/(rrf_k + rank) over each list it appears in.
+    `keyword` = "and" | "or" — how the keyword half matches (see _keyword_ids)."""
     qvec = list(model.query_embed([question]))[0]
     with DB.connection() as conn:
         with conn.cursor() as cur:
-            lists = [_vector_ids(cur, qvec, pool), _keyword_ids(cur, question, pool)]
+            lists = [_vector_ids(cur, qvec, pool), _keyword_ids(cur, question, pool, keyword)]
 
     scores, doc_of = {}, {}
     for ranked_list in lists:
@@ -104,17 +114,36 @@ def retrieve_rerank(question: str, k: int = 5, pool: int = 50, cand: int = 30, r
             cur.execute("SELECT chunk_id, doc_id, text FROM chunks WHERE chunk_id = ANY(%s)", (cids,))
             rows = {cid: (did, text) for cid, did, text in cur.fetchall()}
     cands = [(cid, rows[cid][0], rows[cid][1]) for cid in cids if cid in rows]
-    scores = list(_get_reranker().rerank(question, [text for _, _, text in cands]))
-    order = sorted(zip(cands, scores), key=lambda x: x[1], reverse=True)[:k]
-    result = [(cid, did, float(score), text) for (cid, did, text), score in order]
+    try:
+        scores = list(_get_reranker().rerank(question, [text for _, _, text in cands]))
+        order = sorted(zip(cands, scores), key=lambda x: x[1], reverse=True)[:k]
+        result = [(cid, did, float(score), text) for (cid, did, text), score in order]
+    except Exception as e:                       # FAIL-OPEN: a reranker error must not fail the request
+        print("reranker failed, using hybrid order:", repr(e), file=sys.stderr)
+        fused_score = {cid: sc for cid, _, sc in fused}
+        result = [(cid, did, float(fused_score[cid]), text) for cid, did, text in cands[:k]]
     return (result, fused) if return_candidates else result
+
+
+def drop_injected(hits):
+    """Remove retrieved chunks that look like prompt-injection (a poisoned document).
+    Returns (kept_hits, dropped_chunk_ids). Checked against all 58 real chunks: 0 false positives."""
+    from guardrails import looks_like_injection
+    kept, dropped = [], []
+    for h in hits:                               # h = (chunk_id, doc_id, score, text)
+        if looks_like_injection(h[3]):
+            dropped.append(h[0])
+        else:
+            kept.append(h)
+    return kept, dropped
 
 
 def retrieve_hybrid_text(question: str, k: int = 5, pool: int = 50):
     """Hybrid search (vector+BM25+RRF) that ALSO returns each chunk's text — but NO reranker.
     Used on memory-constrained hosts (e.g. a 512MB free tier) where we skip the 2nd model.
-    Returns the same 4-tuple shape as retrieve_rerank: (chunk_id, doc_id, score, text)."""
-    fused = retrieve_hybrid(question, k=k, pool=pool)          # [(chunk_id, doc_id, score), ...]
+    Returns the same 4-tuple shape as retrieve_rerank: (chunk_id, doc_id, score, text).
+    Uses OR keyword matching — measured best when there is no reranker (see _keyword_ids)."""
+    fused = retrieve_hybrid(question, k=k, pool=pool, keyword="or")   # [(chunk_id, doc_id, score), ...]
     cids = [cid for cid, _, _ in fused]
     if not cids:
         return []

@@ -9,12 +9,11 @@ problem it returns the original question unchanged.
 import os
 import re
 
-from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv(".env.local")
 
-client = OpenAI(api_key=os.environ["GROQ_API_KEY"], base_url="https://api.groq.com/openai/v1")
+from llm import client, CHEAP                                      # shared client + low-effort setting
 MODEL = os.environ.get("GROQ_SMALL_MODEL", "openai/gpt-oss-20b")  # easy task -> cheap/fast model
 
 CONTEXT_SYSTEM = (
@@ -33,6 +32,7 @@ def contextualize(history, question: str) -> str:
     convo = "\n".join(f"{m.get('role')}: {m.get('content')}" for m in history[-6:])
     try:
         resp = client.chat.completions.create(
+            **CHEAP,
             model=MODEL,
             temperature=0,
             messages=[

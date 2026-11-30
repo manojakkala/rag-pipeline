@@ -12,5 +12,11 @@ pool = ConnectionPool(
     os.environ["DATABASE_URL"],
     min_size=1, max_size=5,
     configure=register_vector,
+    # Neon suspends after ~5 idle minutes and closes our connections. Tested: after 7 idle minutes
+    # the next TWO requests failed with "SSL connection has been closed unexpectedly". So we check
+    # each connection when it's handed out (a dead one is silently replaced) ...
+    check=ConnectionPool.check_connection,
+    # ... and retire extra connections before Neon's idle cutoff.
+    max_idle=240,
     open=True,
 )

@@ -18,6 +18,7 @@ from flask import Flask, request, jsonify, send_file, Response
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from werkzeug.middleware.proxy_fix import ProxyFix
+from openai import RateLimitError
 from dotenv import load_dotenv
 
 load_dotenv(".env.local")
@@ -36,12 +37,12 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)   # trust Render's pro
 
 # Rate limit the public endpoint so a traffic spike can't drain the Groq quota.
 # In-memory storage is fine here because we run a single gunicorn worker.
-limiter = Limiter(get_remote_address, app=app, default_limits=[])
+limiter = Limiter(get_remote_address, app=app, default_limits=[], storage_uri="memory://")
 
 
 @app.errorhandler(429)
 def _rate_limited(e):
-    return jsonify({"answer": "You're sending requests too quickly — please wait a moment and try again.",
+    return jsonify({"answer": "Too many requests right now — please wait a little and try again.",
                     "route": "rate-limited", "grounded": None, "sources": [], "spans": []}), 429
 
 
@@ -49,6 +50,14 @@ def _rate_limited(e):
 # LITE_RETRIEVAL=1 skips the cross-encoder reranker: we still do hybrid (vector+BM25) search,
 # just without the extra rerank model — so the whole app fits in ~512MB.
 LITE = bool(os.environ.get("LITE_RETRIEVAL"))
+
+# Rate limits are sized to GROQ's free tier, measured from its response headers: 8,000 tokens/minute per
+# model and 1,000 requests/DAY. One docs answer = ~4 LLM requests and ~1,400 tokens on the small model, so the
+# real ceiling is ~5 answers/minute and ~200/day. A limit above that protects nothing: Groq refuses first.
+# The counters are SHARED by /ask and /ask_stream (per-route counters would give each its own full allowance).
+# Tune with RATE_LIMIT_IP / RATE_LIMIT_GLOBAL (e.g. after upgrading the Groq tier). In-memory: a restart resets them.
+RATE_IP = os.environ.get("RATE_LIMIT_IP", "4 per minute; 40 per hour")
+RATE_GLOBAL = os.environ.get("RATE_LIMIT_GLOBAL", "5 per minute; 180 per day")
 
 
 def _warmup():
@@ -67,6 +76,52 @@ _warmup()
 
 
 NO_HITS = "I couldn't find anything about that in the documents."
+BUSY = ("The AI service is at its usage limit right now (free tier). "
+        "Please try again in a little while.")        # shown when the MODEL PROVIDER refuses (HTTP 429)
+
+MAX_QUESTION_CHARS = 2000      # one question can't blow up the token bill
+MAX_HISTORY_MSGS = 6           # same window the UI sends
+MAX_MSG_CHARS = 1000           # each history message is cut to this length
+
+
+def _clean_history(history):
+    """History comes from the client, so trust nothing: keep only the last few well-formed
+    user/assistant messages, each cut to MAX_MSG_CHARS."""
+    if not isinstance(history, list):
+        return []
+    out = []
+    for m in history[-MAX_HISTORY_MSGS:]:
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
+            out.append({"role": m["role"], "content": m["content"][:MAX_MSG_CHARS]})
+    return out
+
+
+TRACE_FILE = os.environ.get("TRACE_FILE")   # optional: also append traces here (e.g. eval/traces.jsonl)
+
+
+def _log_trace(endpoint, route, grounded, spans):
+    """Save one compact trace per live request so monitoring sees REAL traffic: route, step timings,
+    chunk IDs + scores, grounded. Never the question, chunk text, or context (privacy). Printed as a
+    `TRACE {json}` log line (Render keeps logs) and, if TRACE_FILE is set, appended to that file."""
+    try:
+        slim = []
+        for s in spans or []:
+            item = {"stage": s.get("stage"), "ms": s.get("ms", 0)}
+            for key in ("decision", "grounded", "dropped"):
+                if key in s:
+                    item[key] = s[key]
+            if s.get("chunks"):
+                item["chunks"] = [{"doc": c.get("doc"), "score": c.get("score")} for c in s["chunks"]]
+            slim.append(item)
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "endpoint": endpoint,
+               "route": route, "grounded": grounded, "total_ms": sum(x["ms"] for x in slim), "spans": slim}
+        line = json.dumps(rec)
+        print("TRACE " + line, flush=True)
+        if TRACE_FILE:
+            with open(TRACE_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception as e:                                  # logging must never break a request
+        print("trace log failed:", repr(e), file=sys.stderr)
 
 
 def _classify(question, history, span):
@@ -104,13 +159,16 @@ def _rag_context(q, span):
         hits, fused = retrieve.retrieve_rerank(rq, return_candidates=True); stage = "retrieve+rerank"
         candidates = [{"doc": did, "score": round(float(sc), 4)} for _, did, sc in fused[:12]]
 
+    hits, dropped = retrieve.drop_injected(hits)            # a poisoned document never reaches the model
+
     blocks = [f"[{i}] (source: {h[1]})\n{h[3]}" for i, h in enumerate(hits, 1)]
     context = "\n\n".join(blocks)
     source_list = [{"id": h[1], "url": source_url(h[1])} for h in hits]
     # Deeper trace: the pre-rerank candidate pool, each kept chunk's text, and the full context.
+    extra = {"dropped": dropped} if dropped else {}
     span(stage, t,
          chunks=[{"doc": h[1], "score": round(float(h[2]), 3), "text": " ".join(h[3].split())[:280]} for h in hits],
-         candidates=candidates, context=context[:6000])
+         candidates=candidates, context=context[:6000], **extra)
     return None, context, source_list, candidates, hits
 
 
@@ -158,18 +216,25 @@ def index():
 
 
 @app.route("/ask", methods=["POST"])
-@limiter.limit("15 per minute; 150 per hour")               # per-IP fairness; friendly 429 handled above
-@limiter.limit("40 per minute; 400 per hour", key_func=lambda: "global")  # GLOBAL cap → protects the Groq quota
+@limiter.shared_limit(RATE_IP, scope="per-ip")                                    # per-IP fairness
+@limiter.shared_limit(RATE_GLOBAL, scope="global", key_func=lambda: "global")     # GLOBAL cap → protects the Groq quota
 def ask():
     payload = request.get_json(silent=True) or {}
-    q = (payload.get("question") or "").strip()
-    history = payload.get("history") or []               # recent turns for follow-up questions
+    q = str(payload.get("question") or "").strip()[:MAX_QUESTION_CHARS]
+    history = _clean_history(payload.get("history"))     # recent turns for follow-up questions
     if not q:
         return jsonify({"answer": "Ask me something.", "route": "-", "grounded": None, "sources": [], "spans": []})
     try:
-        return jsonify(traced_ask(q, history))
+        result = traced_ask(q, history)
+        _log_trace("/ask", result["route"], result["grounded"], result["spans"])
+        return jsonify(result)
+    except RateLimitError as e:                           # Groq's own limit — not ours; say so clearly
+        print("provider rate limit:", repr(e)[:200], file=sys.stderr)
+        _log_trace("/ask", "busy", None, [])
+        return jsonify({"answer": BUSY, "route": "busy", "grounded": None, "sources": [], "spans": []})
     except Exception as e:                                # error safety net (C2)
         print("ask error:", repr(e), file=sys.stderr)
+        _log_trace("/ask", "error", None, [])
         return jsonify({"answer": "Sorry — something went wrong (the model service may be busy or rate-limited). Please try again.",
                         "route": "error", "grounded": None, "sources": [], "spans": []})
 
@@ -240,12 +305,12 @@ def stream_ask(question: str, history=None):
 
 
 @app.route("/ask_stream", methods=["POST"])
-@limiter.limit("15 per minute; 150 per hour")
-@limiter.limit("40 per minute; 400 per hour", key_func=lambda: "global")
+@limiter.shared_limit(RATE_IP, scope="per-ip")
+@limiter.shared_limit(RATE_GLOBAL, scope="global", key_func=lambda: "global")
 def ask_stream():
     payload = request.get_json(silent=True) or {}
-    q = (payload.get("question") or "").strip()
-    history = payload.get("history") or []
+    q = str(payload.get("question") or "").strip()[:MAX_QUESTION_CHARS]
+    history = _clean_history(payload.get("history"))
 
     def gen():
         if not q:
@@ -253,9 +318,19 @@ def ask_stream():
             yield _sse({"type": "done", "route": "-", "grounded": None, "sources": [], "spans": []})
             return
         try:
-            yield from stream_ask(q, history)
+            for ev in stream_ask(q, history):
+                if '"type": "done"' in ev:                   # the final event carries the full trace
+                    d = json.loads(ev[len("data: "):])
+                    _log_trace("/ask_stream", d.get("route"), d.get("grounded"), d.get("spans"))
+                yield ev
+        except RateLimitError as e:                          # Groq's own limit — not ours; say so clearly
+            print("provider rate limit:", repr(e)[:200], file=sys.stderr)
+            _log_trace("/ask_stream", "busy", None, [])
+            yield _sse({"type": "token", "text": BUSY})
+            yield _sse({"type": "done", "route": "busy", "grounded": None, "sources": [], "spans": []})
         except Exception as e:                               # error safety net, mid-stream
             print("ask_stream error:", repr(e), file=sys.stderr)
+            _log_trace("/ask_stream", "error", None, [])
             yield _sse({"type": "token", "text": "Sorry — something went wrong (the model service may be busy or rate-limited). Please try again."})
             yield _sse({"type": "done", "route": "error", "grounded": None, "sources": [], "spans": []})
 

@@ -39,7 +39,7 @@ Groq (gpt-oss-120b / 20b) · MCP · Docker · GitHub Actions**
 1. `python -m venv .venv && .venv\Scripts\activate && pip install -r requirements.txt`
 2. Copy `.env.example` → `.env.local` and fill in `DATABASE_URL` (Neon) and `GROQ_API_KEY` (free at console.groq.com).
 3. Apply the schema: `python storage/apply_schema.py`
-4. Ingest: `python ingest/load.py` → `python ingest/chunk.py` → `python ingest/embed.py`
+4. Ingest: `python ingest/load.py` then `python ingest/chunk.py`. Both skip unchanged work, and `chunk.py` embeds as it re-indexes (so live search never sees empty vectors). Add `--dry-run` to either to preview what would change without writing. `ingest/embed.py` is only a backfill tool now.
 5. Start the web app: `python app/server.py` → open http://localhost:5000
 
 ## ☁️ Deploy

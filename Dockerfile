@@ -31,6 +31,8 @@ COPY --chown=user . .
 
 EXPOSE 7860
 
-# Production server: ONE worker (models load once), a few threads, generous timeout.
-# Shell form so ${PORT} expands: Render (and most hosts) inject PORT; locally it defaults to 7860.
-CMD gunicorn --workers 1 --threads 2 --timeout 180 --bind 0.0.0.0:${PORT:-7860} --pythonpath app,query server:app
+# Production server: ONE worker (models load once, shared by all threads) and 2 threads. A streamed answer
+# holds a thread ~5-12s, so 2 threads serve ~10+ answers/minute — more than the Groq free tier allows
+# (measured: ~4-8 answers/minute), so extra threads would only add memory risk on a 512 MB host.
+# WEB_THREADS can raise it if you upgrade the Groq tier. Shell form so ${PORT} / ${WEB_THREADS} expand.
+CMD gunicorn --workers 1 --threads ${WEB_THREADS:-2} --timeout 180 --bind 0.0.0.0:${PORT:-7860} --pythonpath app,query server:app

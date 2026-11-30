@@ -16,16 +16,15 @@ import sys
 import json
 import time
 
-from openai import OpenAI
 from dotenv import load_dotenv
 
-from retrieve import retrieve_rewrite, model  # best retriever + the shared embedder
+from retrieve import retrieve_rewrite, drop_injected, model  # best retriever + the shared embedder
 from db import pool as DB                      # shared connection pool
 
 sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to cp1252
 load_dotenv(".env.local")
 
-client = OpenAI(api_key=os.environ["GROQ_API_KEY"], base_url="https://api.groq.com/openai/v1")
+from llm import client, CHEAP                                      # shared client + low-effort setting
 MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")        # strong model: the final answer
 SMALL = os.environ.get("GROQ_SMALL_MODEL", "openai/gpt-oss-20b")   # cheap model: rewrite + groundedness
 
@@ -56,6 +55,7 @@ GROUND_SYSTEM = (
 def check_groundedness(context: str, answer_text: str):
     """Second LLM call: is every claim in the answer backed by the context?"""
     resp = client.chat.completions.create(
+        **CHEAP,
         model=SMALL,          # fact-checking is an easy task → cheap model
         temperature=0,
         messages=[
@@ -77,6 +77,7 @@ CHAT_SYSTEM = (
 def chat_reply(message: str) -> str:
     """A short, natural reply to greetings / small talk (cheap model, a little warmth)."""
     return client.chat.completions.create(
+        **CHEAP,
         model=SMALL, temperature=0.4,
         messages=[{"role": "system", "content": CHAT_SYSTEM},
                   {"role": "user", "content": message}],
@@ -103,6 +104,7 @@ def stream_draft(context: str, question: str):
 def stream_chat(message: str):
     """Stream a short, friendly small-talk reply token by token (cheap model, a little warmth)."""
     resp = client.chat.completions.create(
+        **CHEAP,
         model=SMALL, temperature=0.4, stream=True,
         messages=[{"role": "system", "content": CHAT_SYSTEM},
                   {"role": "user", "content": message}],
@@ -142,6 +144,7 @@ def _answer_structured(question: str, k: int = 5):
     CLI cache and the web cache can share ONE payload format and never collide."""
     from sources import source_url
     hits = retrieve_rewrite(question, k)        # rewrite (cheap model) + hybrid + rerank
+    hits, _ = drop_injected(hits)               # a poisoned document never reaches the model
     if not hits:
         return "I couldn't find anything about that in the documents.", [], None, ""
     blocks = [f"[{i}] (source: {doc_id})\n{text}"
@@ -168,6 +171,8 @@ def answer(question: str, k: int = 5) -> str:
 
 
 CACHE_THRESHOLD = 0.92   # high bar on purpose: near-but-different questions must NOT share an answer
+CACHE_TTL_DAYS = int(os.environ.get("CACHE_TTL_DAYS", "7"))   # cached answers expire after this many days
+CACHE_ENABLED = os.environ.get("SEMANTIC_CACHE", "on").lower() != "off"   # "off" = no cache reads/writes
 
 
 def _render_cached(payload) -> str:
@@ -205,14 +210,18 @@ def cached_answer(question: str, k: int = 5) -> str:
 def cache_get(question):
     """Embed the question, find the nearest past question, and on a close hit return its stored
     {answer, sources, grounded} payload — skipping rewrite, retrieval, and generation entirely.
-    Returns None on a miss (or on a non-JSON/legacy row, which the web path ignores)."""
+    Returns None on a miss. Only JSON rows (not legacy plain-text ones) and only rows younger than
+    CACHE_TTL_DAYS are considered, so an old or stale-format row can never hide a good one."""
+    if not CACHE_ENABLED:
+        return None
     qvec = list(model.query_embed([question]))[0]          # same embedder as everything else
     with DB.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT answer, 1 - (q_embedding <=> %s) AS sim "
-                "FROM qa_cache ORDER BY q_embedding <=> %s LIMIT 1",
-                (qvec, qvec),
+                "SELECT answer, 1 - (q_embedding <=> %s) AS sim FROM qa_cache "
+                "WHERE answer LIKE '{%%' AND created_at > now() - make_interval(days => %s) "
+                "ORDER BY q_embedding <=> %s LIMIT 1",
+                (qvec, CACHE_TTL_DAYS, qvec),
             )
             row = cur.fetchone()
     if not row or row[1] < CACHE_THRESHOLD:                # no row, or not similar enough → miss
@@ -226,9 +235,17 @@ def cache_get(question):
     return payload
 
 
+def should_cache(sources, grounded) -> bool:
+    """Only cache answers worth repeating: they cite sources AND passed the groundedness check.
+    So an ungrounded answer or an "I couldn't find anything" reply is never served again from cache."""
+    return bool(sources) and grounded is True
+
+
 def cache_put(question, answer, sources, grounded):
-    """Store a web answer (answer + sources + grounded) in the semantic cache as JSON. Best-effort —
-    a cache failure must never lose the answer we already computed for the user."""
+    """Store an answer (answer + sources + grounded) in the semantic cache as JSON — shared by the web
+    app and the CLI/MCP path. Best-effort: a cache failure must never lose the answer we computed."""
+    if not CACHE_ENABLED or not should_cache(sources, grounded):
+        return
     try:
         qvec = list(model.query_embed([question]))[0]
         blob = json.dumps({"answer": answer, "sources": sources, "grounded": grounded})

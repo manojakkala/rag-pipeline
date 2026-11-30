@@ -2,10 +2,12 @@
 storage/apply_schema.py
 Applies storage/schema.sql to our Neon Postgres database.
 
-Run once (safe to re-run) to:
-  - enable the pgvector extension
-  - create the `documents` table
-Then it prints a quick health check, so we KNOW the database actually works.
+Safe to re-run (every statement in schema.sql is IF NOT EXISTS). It creates/updates:
+  - the pgvector extension
+  - tables: documents, chunks (+ embedding, tsv, tenant_id), qa_cache, feedback, dead_letter
+  - indexes: HNSW (vectors), GIN (keywords), tenant
+Then it prints a quick health check (pgvector version + the documents table), so we KNOW the
+database actually works.
 """
 import os
 from pathlib import Path

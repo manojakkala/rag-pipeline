@@ -50,7 +50,8 @@ print(f"   -> globex chunks leaked: {len(leaked)}  =>  {'PASS (isolated)' if not
 
 # --- positive control: ACME can still find its OWN secret ---
 rows2 = retrieve_scoped("what is the launch code?", allowed_tenants=["acme", "public"], k=5)
-print(f"As ACME, searching own secret ('launch code'): found acme chunk = {any(r[2]=='acme' for r in rows2)}")
+own_found = any(r[2] == "acme" for r in rows2)
+print(f"As ACME, searching own secret ('launch code'): found acme chunk = {own_found}")
 
 # --- cleanup ---
 with psycopg.connect(conn_str) as c:
@@ -59,3 +60,8 @@ with psycopg.connect(conn_str) as c:
             cur.execute("DELETE FROM chunks WHERE doc_id=%s", (f"ACL_{tenant}",))
             cur.execute("DELETE FROM documents WHERE doc_id=%s", (f"ACL_{tenant}",))
 print("\nCleaned up demo tenants.")
+
+# Real pass/fail (exit code), checked AFTER cleanup so a failure never leaves test rows behind.
+passed = not leaked and own_found
+print("ACL TEST:", "PASS" if passed else "FAIL")
+sys.exit(0 if passed else 1)

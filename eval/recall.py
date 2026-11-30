@@ -4,6 +4,9 @@ eval/recall.py  —  Stage 2/3: measure RETRIEVAL quality.
 Usage:
   .venv\\Scripts\\python.exe eval\\recall.py          # vector-only (default)
   .venv\\Scripts\\python.exe eval\\recall.py hybrid   # vector + keyword (RRF)
+  .venv\\Scripts\\python.exe eval\\recall.py rerank   # hybrid + cross-encoder (what the CI gate checks)
+  .venv\\Scripts\\python.exe eval\\recall.py rewrite  # query rewrite + rerank (local full pipeline)
+  .venv\\Scripts\\python.exe eval\\recall.py lite     # rewrite + hybrid, no reranker (the live Render demo)
 
 Reports recall@5, recall@10, MRR over answerable questions, plus a no-answer
 check (top cosine score should be LOW for out-of-corpus questions).
@@ -13,11 +16,18 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "query"))
-from retrieve import retrieve, retrieve_hybrid, retrieve_rerank, retrieve_rewrite
+from retrieve import retrieve, retrieve_hybrid, retrieve_rerank, retrieve_rewrite, retrieve_hybrid_text
+
+
+def retrieve_lite(question, k):
+    """The LIVE-DEMO setup (LITE_RETRIEVAL=1 on Render): rewrite + hybrid, no reranker."""
+    from rewrite import rewrite_query
+    return retrieve_hybrid_text(rewrite_query(question), k)
+
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "vector"
 retriever = {"hybrid": retrieve_hybrid, "rerank": retrieve_rerank,
-             "rewrite": retrieve_rewrite}.get(MODE, retrieve)
+             "rewrite": retrieve_rewrite, "lite": retrieve_lite}.get(MODE, retrieve)
 
 GOLDEN = Path(__file__).with_name("golden_set.jsonl")
 K = 10
